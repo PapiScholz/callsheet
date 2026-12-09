@@ -25,7 +25,9 @@ Necesita Python 3.9 o superior (sólo librería estándar) y Claude Code.
 | `/callsheet` | Hace el inventario de todo lo que se carga acá y arma el perfil del repo. Propone qué apagar, con una razón para cada elemento. Espera tu OK y lo aplica con backup |
 | `/callsheet status` | Muestra qué está apagado acá y detecta si Claude Code reescribió su configuración |
 | `/callsheet enable <nombre>` | Vuelve a prender un elemento, acá |
-| `/callsheet restore` | Deshace todo lo que callsheet hizo en este repo |
+| `/callsheet restore` | Vuelve a prender lo que callsheet apagó en este repo, y nada más: lo que Claude Code escribió después se conserva |
+
+Cerrá tus otras sesiones de Claude Code antes de correrlo: también reescriben `~/.claude.json`, y callsheet aborta sin escribir si ese archivo cambia mientras trabaja.
 
 Los cambios rigen desde la **próxima** sesión. Corré `/context` ahí para ver la diferencia.
 
@@ -40,7 +42,7 @@ Nada global. Todo usa interruptores por proyecto que Claude Code ya soporta:
 | Tus skills | el mismo archivo → `skillOverrides: "user-invocable-only"`: el modelo no las ve y vos las seguís teniendo en el menú `/` |
 | Servidores MCP de usuario y conectores de claude.ai | `~/.claude.json` → `disabledMcpServers` de este repo, la misma lista que escribe `/mcp` |
 
-`settings.local.json` y el registro `callsheet.local.json` se agregan al `.gitignore`, porque describen tu máquina, no el proyecto. Antes de cada escritura se hace un backup verificado de los dos archivos.
+`settings.local.json` y el registro `callsheet.local.json` se agregan al `.gitignore`, porque describen tu máquina, no el proyecto. Eso modifica el `.gitignore` versionado del repo, así que `git status` muestra un diff; callsheet avisa cuando lo hace. Antes de cada escritura se hace un backup verificado de los dos archivos, en `~/.claude/callsheet-backups/` (copia `~/.claude.json`, que puede traer configuración de MCP: mantenelo privado).
 
 Los hooks se listan pero no se tocan: Claude Code no tiene forma de apagar un hook suelto por repo.
 

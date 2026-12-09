@@ -4,8 +4,10 @@ import json
 import os
 import sys
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import apply as cs  # noqa: E402
@@ -48,7 +50,7 @@ class Base(unittest.TestCase):
             "plugins": {"mercadopago@official": "repo has no payments"},
             "mcpjson": {"next-devtools": "repo is not Next.js"},
             "mcp": {"claude.ai Gmail": "repo sends no email", "lab": "infra not used here"},
-            "skills": {"almacen-novedades": "belongs to another repo"},
+            "skills": {"other-repo-skill": "belongs to another repo"},
         }
 
     def tearDown(self):
@@ -84,7 +86,7 @@ class Apply(Base):
         local = read(self.local)
         self.assertIs(local["enabledPlugins"]["mercadopago@official"], False)
         self.assertIn("next-devtools", local["disabledMcpjsonServers"])
-        self.assertEqual(local["skillOverrides"]["almacen-novedades"], "user-invocable-only")
+        self.assertEqual(local["skillOverrides"]["other-repo-skill"], "user-invocable-only")
         entry = read(self.claude_json)["projects"][self.key]
         self.assertIn("claude.ai Gmail", entry["disabledMcpServers"])
         self.assertIn("lab", entry["disabledMcpServers"])
@@ -190,13 +192,13 @@ class Gitignore(Base):
 class Enable(Base):
     def test_enable_reverses_each_kind(self):
         self.run_apply()
-        for name in ["mercadopago@official", "next-devtools", "claude.ai Gmail", "almacen-novedades"]:
+        for name in ["mercadopago@official", "next-devtools", "claude.ai Gmail", "other-repo-skill"]:
             kind = cs.enable(self.repo, name, home=self.home)
             self.assertIsNotNone(kind, name)
         local = read(self.local)
         self.assertNotIn("mercadopago@official", local.get("enabledPlugins", {}))
         self.assertNotIn("next-devtools", local.get("disabledMcpjsonServers", []))
-        self.assertNotIn("almacen-novedades", local.get("skillOverrides", {}))
+        self.assertNotIn("other-repo-skill", local.get("skillOverrides", {}))
         self.assertNotIn("claude.ai Gmail", read(self.claude_json)["projects"][self.key]["disabledMcpServers"])
         ledger = read(self.repo / ".claude" / cs.LEDGER_NAME)
         self.assertNotIn("claude.ai Gmail", ledger["disabled"]["mcp"])
@@ -245,6 +247,109 @@ class StatusAndRestore(Base):
         self.run_apply()
         cs.restore(self.repo, home=self.home)
         self.assertFalse(self.local.exists())
+
+
+class RestoreKeepsLaterChanges(Base):
+    def test_restore_keeps_permissions_added_after_apply(self):
+        self.run_apply()
+        local = read(self.local)
+        local["permissions"]["allow"].append("Bash(git status)")
+        local["permissions"]["deny"] = ["Bash(rm *)"]
+        write(self.local, local)
+        cs.restore(self.repo, home=self.home)
+        after = read(self.local)
+        self.assertEqual(after["permissions"], {"allow": ["Bash(npm test)", "Bash(git status)"], "deny": ["Bash(rm *)"]})
+        self.assertNotIn("mercadopago@official", after.get("enabledPlugins", {}))
+        self.assertNotIn("disabledMcpjsonServers", after)
+        self.assertNotIn("skillOverrides", after)
+        self.assertEqual(after["enabledMcpjsonServers"], ["21st", "next-devtools"])
+
+    def test_restore_keeps_project_fields_added_after_apply(self):
+        self.run_apply()
+        cj = read(self.claude_json)
+        cj["projects"][self.key]["allowedTools"].append("Edit")
+        cj["projects"][self.key]["disabledMcpServers"].append("added-later")
+        write(self.claude_json, cj)
+        cs.restore(self.repo, home=self.home)
+        entry = read(self.claude_json)["projects"][self.key]
+        self.assertEqual(entry["allowedTools"], ["Bash", "Edit"])
+        self.assertEqual(entry["disabledMcpServers"], ["already-off", "added-later"])
+
+    def test_restore_leaves_items_that_were_already_off(self):
+        write(self.local, {"enabledPlugins": {"mercadopago@official": False}, "skillOverrides": {"other-repo-skill": "user-invocable-only"}})
+        self.run_apply({"plugins": {"mercadopago@official": "x"}, "skills": {"other-repo-skill": "x"},
+                        "mcp": {"already-off": "x", "lab": "x"}})
+        cs.restore(self.repo, home=self.home)
+        local = read(self.local)
+        self.assertIs(local["enabledPlugins"]["mercadopago@official"], False)
+        self.assertEqual(local["skillOverrides"]["other-repo-skill"], "user-invocable-only")
+        self.assertEqual(read(self.claude_json)["projects"][self.key]["disabledMcpServers"], ["already-off"])
+
+    def test_restore_puts_back_the_previous_value(self):
+        write(self.local, {"enabledPlugins": {"mercadopago@official": True}, "skillOverrides": {"other-repo-skill": "name-only"}})
+        self.run_apply()
+        cs.restore(self.repo, home=self.home)
+        local = read(self.local)
+        self.assertIs(local["enabledPlugins"]["mercadopago@official"], True)
+        self.assertEqual(local["skillOverrides"]["other-repo-skill"], "name-only")
+
+    def test_restore_does_not_need_the_backup_folder(self):
+        result = self.run_apply()
+        shutil.rmtree(result["backup_dir"])
+        cs.restore(self.repo, home=self.home)
+        self.assertNotIn("lab", read(self.claude_json)["projects"][self.key]["disabledMcpServers"])
+        self.assertFalse((self.repo / ".claude" / cs.LEDGER_NAME).exists())
+
+    def test_restore_after_reapply_still_reverts_only_ours(self):
+        self.run_apply()
+        cs.reapply(self.repo, home=self.home, backup_root=self.backups)
+        cs.restore(self.repo, home=self.home)
+        self.assertEqual(read(self.claude_json)["projects"][self.key]["disabledMcpServers"], ["already-off"])
+
+    def test_restore_of_a_0_1_0_ledger_removes_the_names_it_lists(self):
+        self.run_apply()
+        ledger_path = self.repo / ".claude" / cs.LEDGER_NAME
+        ledger = read(ledger_path)
+        del ledger["added"]  # 0.1.0 ledgers had no record of prior state
+        write(ledger_path, ledger)
+        cs.restore(self.repo, home=self.home)
+        self.assertIs("mercadopago@official" in read(self.local).get("enabledPlugins", {}), False)
+        self.assertEqual(read(self.claude_json)["projects"][self.key]["disabledMcpServers"], ["already-off"])
+
+
+class Safety(Base):
+    def test_default_backup_is_under_home_not_temp(self):
+        result = cs.apply(self.repo, self.decision, home=self.home)
+        backup = Path(result["backup_dir"])
+        self.assertEqual(backup.parent, self.home / ".claude" / "callsheet-backups")
+        self.assertTrue((backup / "claude.json").exists())
+
+    def test_apply_aborts_if_claude_json_changes_meanwhile(self):
+        real_backup = cs.backup
+
+        def backup_then_other_session_writes(paths, backup_root=None):
+            dest = real_backup(paths, backup_root)
+            cj = read(self.claude_json)
+            cj["numStartups"] = 8
+            write(self.claude_json, cj)
+            return dest
+
+        before_local = self.local.read_bytes()
+        with mock.patch.object(cs, "backup", backup_then_other_session_writes):
+            with self.assertRaises(RuntimeError):
+                self.run_apply()
+        self.assertEqual(self.local.read_bytes(), before_local)
+        self.assertEqual(read(self.claude_json)["numStartups"], 8)
+        self.assertFalse((self.repo / ".claude" / cs.LEDGER_NAME).exists())
+
+    def test_apply_reports_gitignore_lines_it_added(self):
+        first = self.run_apply()
+        self.assertEqual(sorted(first["gitignore_added"]), sorted(cs.GITIGNORE_LINES))
+        self.assertEqual(self.run_apply()["gitignore_added"], [])
+
+    def test_main_reports_os_errors_as_json(self):
+        with mock.patch.object(cs, "status", side_effect=PermissionError("denied")):
+            self.assertEqual(cs.main(["status", "--repo", str(self.repo)]), 1)
 
 
 class AtomicWrite(unittest.TestCase):

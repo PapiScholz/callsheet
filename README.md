@@ -16,7 +16,7 @@ Every plugin, MCP server, claude.ai connector and skill you install globally loa
 npx skills add PapiScholz/callsheet
 ```
 
-Needs Python 3.9+ (standard library only) and Claude Code.
+Needs Python 3.9+ (standard library only; `python3` on macOS and Linux) and Claude Code.
 
 ## Use
 
@@ -25,7 +25,9 @@ Needs Python 3.9+ (standard library only) and Claude Code.
 | `/callsheet` | Inventories everything that loads here, profiles the repo, proposes what to switch off with a reason for each, waits for your OK, applies it with a backup |
 | `/callsheet status` | Shows what is off here, and detects if Claude Code rewrote its config since |
 | `/callsheet enable <name>` | Switches one item back on, here |
-| `/callsheet restore` | Undoes everything callsheet did in this repo |
+| `/callsheet restore` | Switches back on what callsheet switched off in this repo, and nothing else: anything Claude Code wrote since is kept |
+
+Close your other Claude Code sessions before running it: they rewrite `~/.claude.json` too, and callsheet aborts without writing if that file changes while it works.
 
 Changes take effect in the **next** session. Run `/context` there to see the difference.
 
@@ -40,7 +42,7 @@ Nothing global. Everything is a per-project switch that Claude Code already supp
 | Your skills | same file → `skillOverrides: "user-invocable-only"`: hidden from the model, still in your `/` menu |
 | User MCP servers and claude.ai connectors | `~/.claude.json` → this repo's `disabledMcpServers`, the same list `/mcp` writes |
 
-`settings.local.json` and the ledger `callsheet.local.json` are added to `.gitignore`, because they describe your machine, not the project. A verified backup of both files is made before every write.
+`settings.local.json` and the ledger `callsheet.local.json` are added to `.gitignore`, because they describe your machine, not the project. That edits the repo's tracked `.gitignore`, so `git status` shows a diff; callsheet tells you when it does. A verified backup of both files is made before every write, in `~/.claude/callsheet-backups/` (it copies `~/.claude.json`, which can hold MCP settings: keep it private).
 
 Hooks are listed but never touched: Claude Code has no per-repo switch for a single hook.
 

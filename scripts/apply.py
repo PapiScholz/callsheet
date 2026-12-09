@@ -9,7 +9,12 @@ Nothing is uninstalled. Every change is per-project and reversible:
   mcp         -> ~/.claude.json projects["<repo>"].disabledMcpServers  (user servers, claude.ai connectors)
 
 The last one is the same list /mcp writes when you switch a server off "for this project".
-A ledger with the reasons lives at <repo>/.claude/callsheet.local.json.
+A ledger with the reasons lives at <repo>/.claude/callsheet.local.json. It also records
+which entries callsheet itself added (and what was there before), so `restore` reverts
+only those and keeps everything Claude Code wrote afterwards.
+
+Close other Claude Code sessions before writing: they rewrite ~/.claude.json too. Every
+write aborts if that file changed while callsheet was working.
 
 Usage:
   apply.py apply   --repo PATH --decision FILE.json
@@ -100,21 +105,53 @@ def write_json_atomic(path, data):
             os.remove(tmp)
 
 
+def _sig(path):
+    """(mtime_ns, size) of a file, or None if it does not exist."""
+    try:
+        st = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _assert_unchanged(path, sig):
+    """Abort if someone else (another Claude Code session) wrote the file since we read it."""
+    if _sig(path) != sig:
+        raise RuntimeError(
+            f"{path} changed while callsheet was working (another Claude Code session "
+            "probably wrote it). Close other Claude Code sessions and run the command again. "
+            "Nothing was written.")
+
+
+def default_backup_root(paths):
+    """Backups live next to ~/.claude.json, not in the OS temp folder, which gets cleaned."""
+    return paths["claude_json"].parent / ".claude" / "callsheet-backups"
+
+
+def _private(path, mode):
+    try:
+        os.chmod(path, mode)  # ~/.claude.json can hold MCP env/tokens
+    except OSError:
+        pass
+
+
 def backup(paths, backup_root=None):
     """Copy both files to a fresh folder and verify byte-for-byte before going on."""
-    root = Path(backup_root) if backup_root else Path(tempfile.gettempdir())
+    root = Path(backup_root) if backup_root else default_backup_root(paths)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     dest = root / f"callsheet-backup-{stamp}"
     dest.mkdir(parents=True)
+    _private(dest, 0o700)
     manifest = {}
     for label, src in (("claude.json", paths["claude_json"]), ("settings.local.json", paths["local"])):
         if src.exists():
             shutil.copy2(src, dest / label)
+            _private(dest / label, 0o600)
             if (dest / label).read_bytes() != src.read_bytes():
                 raise RuntimeError(f"backup of {src} does not match the original")
             manifest[label] = str(src)
         else:
-            manifest[label] = None  # did not exist: restore removes it
+            manifest[label] = None  # did not exist before callsheet
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return dest
 
@@ -150,9 +187,13 @@ def _normalize_off(local):
             so[k] = HIDE
 
 
-def _project_entries(cj, repo):
+def _project_items(cj, repo):
     projects = cj.setdefault("projects", {})
-    return [projects.setdefault(k, {}) for k in key_variants(projects, project_key(repo))]
+    return [(k, projects.setdefault(k, {})) for k in key_variants(projects, project_key(repo))]
+
+
+def _project_entries(cj, repo):
+    return [e for _, e in _project_items(cj, repo)]
 
 
 def ensure_gitignore(repo):
@@ -164,6 +205,7 @@ def ensure_gitignore(repo):
         sep = "" if (not text or text.endswith("\n")) else "\n"
         with open(gi, "w", encoding="utf-8", newline="\n") as f:
             f.write(text + sep + "\n".join(missing) + "\n")
+    return missing  # lines added to the repo's tracked .gitignore: the report must say so
 
 
 def validate(decision):
@@ -175,38 +217,78 @@ def validate(decision):
             raise ValueError(f"{k} must map name -> reason")
 
 
+def _ledger_added(ledger):
+    """What callsheet itself added: kind -> name -> what was there before.
+    A ledger from 0.1.0 has no such record: every name it lists counts as added
+    (nothing is known about the prior state)."""
+    if "added" in ledger:
+        return ledger["added"]
+    return {kind: {n: {} for n in names} for kind, names in ledger.get("disabled", {}).items()}
+
+
+def _record_prior(added, local, items, decision):
+    """Before switching anything off, note which entries callsheet is really adding and
+    what they held, so restore can put exactly that back. Entries already off, or already
+    recorded by an earlier apply, are not ours to undo."""
+    ep = local.get("enabledPlugins", {})
+    so = local.get("skillOverrides", {})
+    dj = local.get("disabledMcpjsonServers", [])
+    en = local.get("enabledMcpjsonServers", [])
+    for n in decision.get("plugins", {}):
+        if n not in added.setdefault("plugins", {}) and ep.get(n) is not False:
+            added["plugins"][n] = {"existed": n in ep, "value": ep.get(n)}
+    for n in decision.get("skills", {}):
+        if n not in added.setdefault("skills", {}) and so.get(n) not in (HIDE, "off"):
+            added["skills"][n] = {"existed": n in so, "value": so.get(n)}
+    for n in decision.get("mcpjson", {}):
+        if n not in added.setdefault("mcpjson", {}) and n not in dj:
+            added["mcpjson"][n] = {"was_enabled": n in en}
+    for n in decision.get("mcp", {}):
+        known = added.setdefault("mcp", {}).get(n, {}).get("keys", [])
+        new = [k for k, e in items if k not in known and n not in e.get("disabledMcpServers", [])]
+        if new:
+            added["mcp"][n] = {"keys": known + new}
+
+
 def apply(repo, decision, home=None, backup_root=None):
     validate(decision)
     p = files(repo, home)
     # Read everything first: a broken file aborts before anything is written.
     local = read_json(p["local"])
+    cj_sig = _sig(p["claude_json"])
     cj = read_json(p["claude_json"])
     ledger = read_json(p["ledger"], {"disabled": {}})
     dest = backup(p, backup_root)
 
+    added = _ledger_added(ledger)
+    _record_prior(added, local, _project_items(cj, repo), decision)
     for kind in ("plugins", "mcpjson", "skills"):
         _set_local(local, kind, list(decision.get(kind, {})))
     _normalize_off(local)
     for entry in _project_entries(cj, repo):
         _uniq_add(entry.setdefault("disabledMcpServers", []), list(decision.get("mcp", {})))
 
+    _assert_unchanged(p["claude_json"], cj_sig)
     write_json_atomic(p["local"], local)
     write_json_atomic(p["claude_json"], cj)
 
+    ledger.setdefault("disabled", {})
     for kind in KINDS:
         ledger["disabled"].setdefault(kind, {}).update(decision.get(kind, {}))
+    ledger["added"] = added
     ledger.setdefault("first_backup_dir", str(dest))
     ledger["backup_dir"] = str(dest)
     ledger["applied_at"] = datetime.now().isoformat(timespec="seconds")
     write_json_atomic(p["ledger"], ledger)
-    ensure_gitignore(repo)
-    return {"backup_dir": str(dest), "ledger": str(p["ledger"])}
+    gitignore_added = ensure_gitignore(repo)
+    return {"backup_dir": str(dest), "ledger": str(p["ledger"]), "gitignore_added": gitignore_added}
 
 
 def enable(repo, name, home=None):
     """Switch one item back on. Returns its kind, or None if it was not off."""
     p = files(repo, home)
     local = read_json(p["local"])
+    cj_sig = _sig(p["claude_json"])
     cj = read_json(p["claude_json"])
     found = None
     if local.get("enabledPlugins", {}).get(name) is False:
@@ -226,12 +308,14 @@ def enable(repo, name, home=None):
     if not found:
         return None
     if found == "mcp":
+        _assert_unchanged(p["claude_json"], cj_sig)
         write_json_atomic(p["claude_json"], cj)
     else:
         write_json_atomic(p["local"], local)
     if p["ledger"].exists():
         ledger = read_json(p["ledger"])
         ledger.get("disabled", {}).get(found, {}).pop(name, None)
+        ledger.get("added", {}).get(found, {}).pop(name, None)
         write_json_atomic(p["ledger"], ledger)
     return found
 
@@ -265,33 +349,90 @@ def reapply(repo, home=None, backup_root=None):
     return apply(repo, ledger.get("disabled", {}), home=home, backup_root=backup_root)
 
 
+def _revert_local(local, added):
+    """Undo only what callsheet added to settings.local.json. Returns the names reverted."""
+    done = []
+    ep = local.get("enabledPlugins", {})
+    for n, prior in added.get("plugins", {}).items():
+        if ep.get(n) is False:  # still as callsheet left it
+            if prior.get("existed"):
+                ep[n] = prior.get("value")
+            else:
+                del ep[n]
+            done.append(n)
+    so = local.get("skillOverrides", {})
+    for n, prior in added.get("skills", {}).items():
+        if so.get(n) in (HIDE, "off"):
+            if prior.get("existed"):
+                so[n] = prior.get("value")
+            else:
+                del so[n]
+            done.append(n)
+    dj = local.get("disabledMcpjsonServers", [])
+    for n, prior in added.get("mcpjson", {}).items():
+        if n in dj:
+            dj.remove(n)
+            if prior.get("was_enabled"):
+                _uniq_add(local.setdefault("enabledMcpjsonServers", []), [n])
+            done.append(n)
+    for k in ("enabledPlugins", "skillOverrides", "disabledMcpjsonServers"):
+        if k in local and not local[k]:
+            del local[k]
+    return done
+
+
+def _revert_claude_json(cj, repo, added):
+    """Undo only what callsheet added to this repo's entries in ~/.claude.json."""
+    projects = cj.setdefault("projects", {})
+    variants = key_variants(projects, project_key(repo))
+    done = []
+    for n, info in added.get("mcp", {}).items():
+        for k in info.get("keys") or variants:
+            lst = projects.get(k, {}).get("disabledMcpServers", [])
+            if n in lst:
+                lst.remove(n)
+                if n not in done:
+                    done.append(n)
+    for k in set(variants) | {k for i in added.get("mcp", {}).values() for k in i.get("keys", [])}:
+        entry = projects.get(k)
+        if entry is None:
+            continue
+        if not entry.get("disabledMcpServers", True):
+            del entry["disabledMcpServers"]
+        if not entry:
+            del projects[k]
+    return done
+
+
 def restore(repo, home=None):
-    """Back to the state before the FIRST apply: settings.local.json whole, and only
-    this repo's entry in ~/.claude.json (everything else there is kept)."""
+    """Revert only what callsheet added, using the ledger. Anything Claude Code wrote
+    since (new permissions, other servers, other projects) is kept. The backup is not
+    needed, so it still works if the backup folder was deleted.
+    Ledgers from 0.1.0 do not record prior state: every name they list is removed."""
     p = files(repo, home)
     ledger = read_json(p["ledger"])
     if not ledger:
         raise ValueError("nothing to restore: no ledger in this repo")
-    dest = Path(ledger.get("first_backup_dir") or ledger["backup_dir"])
-    manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+    added = _ledger_added(ledger)
+    reverted = {}
 
-    if manifest.get("settings.local.json"):
-        shutil.copy2(dest / "settings.local.json", p["local"])
-    elif p["local"].exists():
-        p["local"].unlink()
-
-    old_cj = read_json(dest / "claude.json") if manifest.get("claude.json") else {}
-    old_projects = old_cj.get("projects", {})
-    cj = read_json(p["claude_json"])
-    projects = cj.setdefault("projects", {})
-    for key in key_variants(projects, project_key(repo)):
-        if key in old_projects:
-            projects[key] = old_projects[key]
+    if p["local"].exists():
+        local = read_json(p["local"])
+        reverted["local"] = _revert_local(local, added)
+        if local:
+            write_json_atomic(p["local"], local)
         else:
-            projects.pop(key, None)
-    write_json_atomic(p["claude_json"], cj)
+            p["local"].unlink()  # callsheet had created it and nothing else lives there
+
+    if added.get("mcp") and p["claude_json"].exists():
+        cj_sig = _sig(p["claude_json"])
+        cj = read_json(p["claude_json"])
+        reverted["mcp"] = _revert_claude_json(cj, repo, added)
+        _assert_unchanged(p["claude_json"], cj_sig)
+        write_json_atomic(p["claude_json"], cj)
+
     p["ledger"].unlink()
-    return str(dest)
+    return {"reverted": reverted}
 
 
 # ---------- cli ----------
@@ -320,9 +461,12 @@ def main(argv=None):
         elif a.command == "reapply":
             out = reapply(a.repo)
         else:
-            out = {"restored_from": restore(a.repo)}
+            out = restore(a.repo)
     except (ValueError, RuntimeError) as e:
         print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        return 1
+    except OSError as e:  # missing folder, permissions, full disk: say it, no traceback
+        print(json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
         return 1
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0 if "error" not in out else 1

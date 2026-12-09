@@ -16,15 +16,17 @@ This skill switches off, **for the current repo only**, the plugins, MCP servers
 | Invocation | Do |
 |---|---|
 | `/callsheet` | Full run: steps 1-6 below |
-| `/callsheet status` | `python "<base>/scripts/apply.py" status --repo .`; report what is off and any `drift`. If there is drift, offer `reapply` |
-| `/callsheet enable <name>` | `python "<base>/scripts/apply.py" enable --repo . --name "<name>"` |
-| `/callsheet restore` | Confirm with the user, then `python "<base>/scripts/apply.py" restore --repo .` |
+| `/callsheet status` | `<py> "<base>/scripts/apply.py" status --repo .`; report what is off and any `drift`. If there is drift, offer `reapply` |
+| `/callsheet enable <name>` | `<py> "<base>/scripts/apply.py" enable --repo . --name "<name>"` |
+| `/callsheet restore` | Confirm with the user, then `<py> "<base>/scripts/apply.py" restore --repo .`. It removes only what callsheet switched off (per the ledger); anything Claude Code wrote since is kept. It does not need the backup folder |
 
-`<base>` is this skill's base directory. On Windows, add `-X utf8` after `python`.
+`<base>` is this skill's base directory. `<py>` is `python3` on macOS and Linux, and `python -X utf8` on Windows (use whichever exists; the scripts need Python 3.9+). `<out>` is a new folder outside the repo, for example from `mktemp -d` (macOS/Linux) or under `$env:TEMP` (Windows): the inventory and decision files go there.
+
+Every mode that writes (`apply`, `enable`, `reapply`, `restore`) edits `~/.claude.json`, which every open Claude Code session also rewrites. **Ask the user to close their other Claude Code sessions first.** The script aborts without writing if that file changes while it works; if that happens, ask again to close them and rerun.
 
 ## Full run
 
-**1. Inventory.** Run `python "<base>/scripts/inventory.py" --repo . --out "<scratchpad>/callsheet-inventory.json"`. It takes up to a minute because it health-checks MCP servers. Read the whole file in parts. It holds the full description of every enabled plugin, the skills and MCP servers inside each plugin, every MCP server, every user skill, every hook, and what is already off in this repo.
+**1. Inventory.** Run `<py> "<base>/scripts/inventory.py" --repo . --out "<out>/callsheet-inventory.json"`. It takes up to a minute because it health-checks MCP servers. Read the whole file in parts. It holds the full description of every enabled plugin, the skills and MCP servers inside each plugin, every MCP server, every user skill, every hook, and what is already off in this repo.
 
 **2. Profile the repo.** Read `references/criteria.md`, then:
 - `CLAUDE.md` and `AGENTS.md` for the repo, **and the user's global `~/.claude/CLAUDE.md`**. Global rules can make a plugin mandatory, for example "invoke X before any subagent".
@@ -40,7 +42,7 @@ Write down the answers to the questions in `references/criteria.md` § Profile. 
 
 **4. Propose and wait.** Show one table per kind with columns `Item | keep / off / ask | Reason (≤12 words)`, then the `ask` items as questions. **Write nothing until the user answers.**
 
-**5. Apply.** Write the approved `off` items to `<scratchpad>/callsheet-decision.json` as `{"plugins": {id: reason}, "mcpjson": {...}, "mcp": {...}, "skills": {...}}`, then run `python "<base>/scripts/apply.py" apply --repo . --decision <file>`.
+**5. Apply.** Write the approved `off` items to `<out>/callsheet-decision.json` as `{"plugins": {id: reason}, "mcpjson": {...}, "mcp": {...}, "skills": {...}}`, then ask the user to close their other Claude Code sessions and run `<py> "<base>/scripts/apply.py" apply --repo . --decision <file>`.
 
 | Kind | Inventory field | Where it is switched off |
 |---|---|---|
@@ -51,12 +53,12 @@ Write down the answers to the questions in `references/criteria.md` § Profile. 
 
 A plugin's own skills and MCP servers go off **with the plugin**; there is no way to switch them off one by one. Hooks cannot be switched off one by one per repo: report them, never touch them.
 
-**6. Report.** Say what went off, the backup folder, how to turn any item back on (`/callsheet enable <name>`), and that the effect starts in the **next** session, where `/context` shows the drop.
+**6. Report.** Say what went off, the backup folder (under `~/.claude/callsheet-backups/`; it can hold your MCP settings, so keep it private), any lines the output lists in `gitignore_added` (callsheet edited the repo's tracked `.gitignore`, so `git status` will show a diff there), how to turn any item back on (`/callsheet enable <name>`), and that the effect starts in the **next** session, where `/context` shows the drop.
 
 ## Never switch off
 
 - `callsheet` itself.
-- Skills with `greenroom_gate: true`. They are the only route to the hidden skills behind them.
+- Skills with `greenroom_gate: true`. They are the gate skills of [greenroom](https://github.com/PapiScholz/greenroom), a separate tool that hides skills behind them, and the only route to those hidden skills. The inventory marks them only if `~/.claude/greenroom/registry.json` exists; without greenroom none appear.
 - Anything a global or repo instruction file makes mandatory.
 - Items that cost no context (hooks-only plugins, LSP plugins): nothing is saved.
 
